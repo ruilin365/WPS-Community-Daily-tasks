@@ -6,7 +6,7 @@
 // @updateURL    https://raw.githubusercontent.com/ruilin365/WPS-Community-Daily-tasks/main/WPS-Community-Daily-Tasks.user.js
 // @downloadURL  https://raw.githubusercontent.com/ruilin365/WPS-Community-Daily-tasks/main/WPS-Community-Daily-Tasks.user.js
 // @icon         https://bbs.wps.cn/favicon.ico
-// @version      1.0.0
+// @version      1.0.1
 // @description  WPS 社区每日任务：每日签到、打卡领会员、天天抽奖、会员试用、任务中心领奖。打开 bbs.wps.cn 自动完成，活动地址不硬编码。
 // @author       ruilin365
 // @match        https://bbs.wps.cn/*
@@ -66,7 +66,7 @@
   var KEY_RUN_INFO = "wps_cdt_run_info";
   var KEY_TC_RAW = "wps_cdt_tc_raw";
   var KEY_TC_COMP = "wps_cdt_tc_comp";
-  var SCRIPT_VERSION = "1.0.0";
+  var SCRIPT_VERSION = "1.0.1";
   var KEY_BOARD = "wps_cdt_board";
   var KEY_PANEL_HIDDEN = "wps_cdt_panel_hidden";
   var KEY_PANEL_COLLAPSED = "wps_cdt_panel_collapsed";
@@ -1817,7 +1817,7 @@
   }
 
   function isExcludedTask(title) {
-    return /\u5f00\u901a\u4f1a\u5458|\u9080\u8bf7\u597d\u53cb|\u9080\u8bf7|\u7eed\u8d39|\u652f\u4ed8|\u8d2d\u4e70/.test(String(title || ""));
+    return /\u5f00\u901a\u4f1a\u5458|\u9080\u8bf7\u597d\u53cb|\u7eed\u8d39|\u652f\u4ed8|\u8d2d\u4e70/.test(String(title || ""));
   }
 
   async function runTaskCenterTask(activity, page, component) {
@@ -2051,6 +2051,9 @@
     var pageErrors = [];
     var scannedPages = 0;
     var diagNote = "";
+    // Lottery runs only after every task has been claimed: tasks can grant fresh
+    // draw attempts, and those must be counted before we look at "times left".
+    var lotteryPages = [];
 
     for (var i = 0; i < list.length; i += 1) {
       var item = list[i];
@@ -2103,10 +2106,13 @@
         }
       }
 
+      if (findComponent(components, "lottery")) {
+        lotteryPages.push({ activity: item.activity, page: item.page, components: components });
+      }
+
       var tasks = [
         { kind: "trial", component: findComponent(components, "trial"), run: runTrialTask },
         { kind: "fragment", component: findComponent(components, "fragment"), run: runFragmentTask },
-        { kind: "lottery", component: findComponent(components, "lottery"), run: function (activity, page) { return runAllLotteries(activity, page, components); } },
         { kind: "taskcenter", component: taskCenterComp, run: runTaskCenterTask }
       ];
 
@@ -2147,6 +2153,49 @@
 
         await sleep(CFG.taskGapMs);
       }
+    }
+
+    // Phase 2 — lottery. Every task above has been handled, so any draw attempts
+    // granted by them are already visible; re-read page_info to get the real count.
+    for (var q = 0; q < lotteryPages.length; q += 1) {
+      var lotto = lotteryPages[q];
+      var fresh = await fetchPageInfo(lotto.activity, lotto.page);
+      var lottoComponents = fresh.json ? collectComponents(fresh.json, []) : lotto.components;
+      var lottoComp = findComponent(lottoComponents, "lottery");
+      if (!lottoComp) continue;
+
+      seenAny = true;
+      var lottoKey = lotto.activity + "|lottery";
+      if (!force && state.done[lottoKey]) {
+        lines.push(taskLabel("lottery") + "\u5df2\u5b8c\u6210");
+        setTaskStatus("lottery", "ok", "\u4eca\u65e5\u5df2\u5b8c\u6210");
+        handled.lottery = true;
+        continue;
+      }
+
+      setTaskStatus("lottery", "running", "");
+      var lottoResult;
+      try {
+        lottoResult = await runAllLotteries(lotto.activity, lotto.page, lottoComponents);
+      } catch (err) {
+        log("task lottery threw", err);
+        lottoResult = { ok: false, msg: "\u6267\u884c\u5f02\u5e38\uff1a" + (err && err.message || err) };
+      }
+
+      log("[lottery]", lottoResult.msg);
+      lines.push(taskLabel("lottery") + (lottoResult.ok ? "\u2713" : "\u2717"));
+      handled.lottery = true;
+      if (lottoResult.skipped) {
+        setTaskStatus("lottery", "skip", lottoResult.msg);
+      } else if (lottoResult.ok) {
+        state.done[lottoKey] = true;
+        setTaskStatus("lottery", "ok", lottoResult.msg);
+      } else {
+        failures += 1;
+        setTaskStatus("lottery", "fail", lottoResult.msg);
+      }
+
+      await sleep(CFG.taskGapMs);
     }
 
     ["fragment", "lottery", "trial", "taskcenter"].forEach(function (kind) {
